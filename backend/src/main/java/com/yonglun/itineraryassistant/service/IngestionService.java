@@ -21,6 +21,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 
 @Service
 public class IngestionService {
@@ -32,7 +33,12 @@ public class IngestionService {
     private final VectorStore vectorStore;
     private final ObjectMapper objectMapper;
 
-    private final Map<String, String> destinationByDocumentId = new ConcurrentHashMap<>();
+    // shortcut: per-instance index drives stale-chunk deletion, query the table instead if running several instances.
+    private final Map<String, IndexedDocument> index = new ConcurrentHashMap<>();
+    private final Map<String, Object> fileLocks = new ConcurrentHashMap<>();
+    private final TokenTextSplitter splitter = TokenTextSplitter.builder().build();
+
+    public record IndexedDocument(String destination, String sourceFilename, String docId) {}
 
     public IngestionService(VectorStore vectorStore, ObjectMapper objectMapper) {
         this.vectorStore = vectorStore;
@@ -40,6 +46,10 @@ public class IngestionService {
     }
 
     public int ingestDocuments(List<TravelDocumentDto> items, String defaultDestination) {
+        return ingestDocuments(items, defaultDestination, null);
+    }
+
+    private int ingestDocuments(List<TravelDocumentDto> items, String defaultDestination, String sourceFilename) {
         if (items == null || items.isEmpty()) {
             return 0;
         }
@@ -50,13 +60,17 @@ public class IngestionService {
             if (item == null) continue;
             String dest = hasText(item.destination()) ? item.destination().trim()
                     : (hasText(defaultDestination) ? defaultDestination.trim() : "General");
-            documents.add(toDocument(item, dest));
+            documents.addAll(toDocuments(item, dest, sourceFilename));
         }
 
         return recordAndStore(documents);
     }
 
     public int ingestDestinationKnowledge(List<String> rawArticles, String destination) {
+        return ingestArticles(rawArticles, destination, null);
+    }
+
+    private int ingestArticles(List<String> rawArticles, String destination, String sourceFilename) {
         if (rawArticles == null || rawArticles.isEmpty()) {
             return 0;
         }
@@ -67,11 +81,18 @@ public class IngestionService {
                 .map(this::sanitizeText)
                 .filter(this::hasText)
                 .map(String::trim)
-                .map(content -> new Document(
-                        generateDeterministicId(dest, "article", content),
-                        content,
-                        Map.of("destination", dest, "type", "travel_guide")
-                ))
+                .flatMap(article -> chunk(article).stream())
+                .map(content -> {
+                    Map<String, Object> meta = new HashMap<>();
+                    meta.put("destination", dest);
+                    meta.put("type", "travel_guide");
+                    putIfText(meta, "source_filename", sourceFilename);
+                    return new Document(
+                            // Per-file ids stop one file's re-upload from deleting text another file shares.
+                            generateDeterministicId(dest, sourceFilename != null ? sourceFilename : "article", content),
+                            "Destination: " + dest + "\n\n" + content,
+                            meta);
+                })
                 .toList();
 
         return recordAndStore(docs);
@@ -82,6 +103,13 @@ public class IngestionService {
             throw new IllegalArgumentException("File cannot be empty.");
         }
 
+        String sourceFilename = sanitizeText(file.getOriginalFilename());
+        synchronized (fileLocks.computeIfAbsent(String.valueOf(sourceFilename), key -> new Object())) {
+            return parseAndStore(file, fallbackDestination, sourceFilename);
+        }
+    }
+
+    private int parseAndStore(MultipartFile file, String fallbackDestination, String cleanFilename) throws Exception {
         String filename = file.getOriginalFilename() != null ? file.getOriginalFilename().toLowerCase() : "";
         String dest = hasText(fallbackDestination) ? sanitizeText(fallbackDestination).trim() : "General";
 
@@ -92,9 +120,8 @@ public class IngestionService {
                     .map(this::sanitizeDocument)
                     .filter(doc -> doc != null && hasText(doc.getText()))
                     .toList();
-            List<Document> splitDocs = TokenTextSplitter.builder().build().apply(rawDocs);
+            List<Document> splitDocs = splitter.apply(rawDocs);
 
-            String cleanFilename = sanitizeText(file.getOriginalFilename());
             List<Document> enrichedDocs = splitDocs.stream()
                     .map(this::sanitizeDocument)
                     .filter(doc -> doc != null && hasText(doc.getText()))
@@ -127,23 +154,23 @@ public class IngestionService {
             if (root.isArray()) {
                 if (!root.isEmpty() && root.get(0).isTextual()) {
                     List<String> articles = objectMapper.convertValue(root, new TypeReference<List<String>>() {});
-                    return ingestDestinationKnowledge(articles, dest);
+                    return ingestArticles(articles, dest, cleanFilename);
                 }
                 List<TravelDocumentDto> items = objectMapper.convertValue(root, new TypeReference<List<TravelDocumentDto>>() {});
-                return ingestDocuments(items, dest);
+                return ingestDocuments(items, dest, cleanFilename);
             }
 
             if (root.isObject()) {
                 String targetDest = root.hasNonNull("destination") ? root.get("destination").asText() : dest;
                 if (root.has("documents")) {
                     List<TravelDocumentDto> items = objectMapper.convertValue(root.get("documents"), new TypeReference<List<TravelDocumentDto>>() {});
-                    return ingestDocuments(items, targetDest);
+                    return ingestDocuments(items, targetDest, cleanFilename);
                 }
                 if (root.has("articles")) {
                     List<String> articles = objectMapper.convertValue(root.get("articles"), new TypeReference<List<String>>() {});
-                    return ingestDestinationKnowledge(articles, targetDest);
+                    return ingestArticles(articles, targetDest, cleanFilename);
                 }
-                return ingestDocuments(List.of(objectMapper.convertValue(root, TravelDocumentDto.class)), targetDest);
+                return ingestDocuments(List.of(objectMapper.convertValue(root, TravelDocumentDto.class)), targetDest, cleanFilename);
             }
 
             throw new IllegalArgumentException("Unsupported JSON structure for ingestion.");
@@ -155,12 +182,35 @@ public class IngestionService {
 
         String rawText = new String(file.getBytes(), StandardCharsets.UTF_8);
         String text = sanitizeText(rawText);
-        List<String> articles = Arrays.stream(text.split("(?m)^\\s*$\\n+"))
-                .map(String::trim)
-                .filter(this::hasText)
-                .toList();
+        return ingestArticles(splitParagraphs(text), dest, cleanFilename);
+    }
 
-        return ingestDestinationKnowledge(articles.isEmpty() ? List.of(text.trim()) : articles, dest);
+    private List<String> splitParagraphs(String text) {
+        List<String> paragraphs = new ArrayList<>();
+        StringBuilder headings = new StringBuilder();
+        for (String raw : text.split("(?m)^\\s*$\\n+")) {
+            String paragraph = raw.trim();
+            if (paragraph.isEmpty()) continue;
+            if (isHeading(paragraph)) {
+                headings.append(paragraph).append("\n\n");
+            } else {
+                paragraphs.add(headings + paragraph);
+                headings.setLength(0);
+            }
+        }
+        if (!headings.isEmpty()) paragraphs.add(headings.toString().trim());
+        return paragraphs;
+    }
+
+    private boolean isHeading(String paragraph) {
+        return !paragraph.contains("\n")
+                && (paragraph.startsWith("#") || (paragraph.length() < 80 && !paragraph.matches(".*[.!?。！？]$")));
+    }
+
+    private List<String> chunk(String text) {
+        List<String> chunks = splitter.split(new Document(text)).stream().map(Document::getText).toList();
+        // The splitter drops very short text, which must still be stored.
+        return chunks.isEmpty() ? List.of(text) : chunks;
     }
 
     public List<Document> similaritySearch(String query, int topK) {
@@ -171,24 +221,27 @@ public class IngestionService {
     }
 
     public int getIngestedDocumentCount() {
-        return destinationByDocumentId.size();
+        return index.size();
     }
 
     public Set<String> getIngestedDestinations() {
-        return new TreeSet<>(destinationByDocumentId.values());
+        return new TreeSet<>(getDestinationDocumentCounts().keySet());
     }
 
     public Map<String, Integer> getDestinationDocumentCounts() {
         Map<String, Integer> counts = new TreeMap<>();
-        destinationByDocumentId.values().forEach(dest -> counts.merge(dest, 1, Integer::sum));
+        index.values().forEach(entry -> counts.merge(entry.destination(), 1, Integer::sum));
         return counts;
     }
 
-    public void restoreDocumentIndex(Map<String, String> destinationById) {
-        destinationById.forEach((id, dest) -> destinationByDocumentId.putIfAbsent(id, hasText(dest) ? dest.trim() : "General"));
+    public void restoreDocumentIndex(Map<String, IndexedDocument> documentsById) {
+        documentsById.forEach((id, entry) -> index.putIfAbsent(id, new IndexedDocument(
+                hasText(entry.destination()) ? entry.destination().trim() : "General",
+                entry.sourceFilename(),
+                entry.docId())));
     }
 
-    private Document toDocument(TravelDocumentDto item, String destination) {
+    private List<Document> toDocuments(TravelDocumentDto item, String destination, String sourceFilename) {
         String dest = sanitizeText(destination);
         dest = hasText(dest) ? dest.trim() : "General";
         String content = (item.content() != null) ? sanitizeText(item.content()).trim() : "";
@@ -197,7 +250,7 @@ public class IngestionService {
         // PgVectorStore ids are UUIDs, so readable ids like "kyoto-ryoanji" are hashed and kept in doc_id.
         String docId = sourceId != null
                 ? UUID.nameUUIDFromBytes(sourceId.getBytes(StandardCharsets.UTF_8)).toString()
-                : generateDeterministicId(dest, title, content);
+                : generateDeterministicId(dest, sourceFilename != null ? sourceFilename + "::" + title : title, content);
 
         Map<String, Object> metadata = new HashMap<>();
         metadata.put("destination", dest);
@@ -221,8 +274,12 @@ public class IngestionService {
             }
         }
         if (item.metadata() != null && !item.metadata().isEmpty()) {
-            metadata.putAll(sanitizeMetadata(item.metadata()));
+            Map<String, Object> custom = new HashMap<>(sanitizeMetadata(item.metadata()));
+            // These keys decide which stored rows get deleted, so callers cannot set them.
+            custom.keySet().removeAll(List.of("doc_id", "source_filename"));
+            metadata.putAll(custom);
         }
+        putIfText(metadata, "source_filename", sourceFilename);
 
         StringBuilder sb = new StringBuilder("Destination: ").append(dest).append("\n");
         appendField(sb, "Title: ", sanitizeText(item.title()));
@@ -231,11 +288,17 @@ public class IngestionService {
         appendField(sb, "Best Time to Visit: ", sanitizeText(item.bestTimeToVisit()));
         appendField(sb, "Suggested Duration: ", sanitizeText(item.suggestedDuration()));
 
-        if (hasText(content)) {
-            sb.append("\n").append(content);
+        if (!hasText(content)) {
+            return List.of(new Document(docId, sb.toString().trim(), metadata));
         }
 
-        return new Document(docId, sb.toString().trim(), metadata);
+        List<String> chunks = chunk(content);
+        return IntStream.range(0, chunks.size())
+                .mapToObj(i -> new Document(
+                        i == 0 ? docId : UUID.nameUUIDFromBytes((docId + "#" + i).getBytes(StandardCharsets.UTF_8)).toString(),
+                        sb + "\n" + chunks.get(i),
+                        metadata))
+                .toList();
     }
 
     private int recordAndStore(List<Document> docs) {
@@ -255,16 +318,49 @@ public class IngestionService {
 
         vectorStore.add(uniqueDocs);
 
+        Map<String, IndexedDocument> added = new HashMap<>();
+        uniqueDocs.forEach(doc -> added.put(doc.getId(), toIndexEntry(doc)));
+        deleteStale(added);
+        index.putAll(added);
+
         Set<String> destinations = new TreeSet<>();
-        for (Document doc : uniqueDocs) {
-            Object destMeta = doc.getMetadata().get("destination");
-            String dest = (destMeta instanceof String d && hasText(d)) ? d.trim() : "General";
-            destinationByDocumentId.put(doc.getId(), dest);
-            destinations.add(dest);
-        }
+        added.values().forEach(entry -> destinations.add(entry.destination()));
 
         log.info("Successfully ingested {} unique documents into VectorStore for destinations: {}", uniqueDocs.size(), destinations);
         return uniqueDocs.size();
+    }
+
+    private IndexedDocument toIndexEntry(Document doc) {
+        Object destMeta = doc.getMetadata().get("destination");
+        String dest = (destMeta instanceof String d && hasText(d)) ? d.trim() : "General";
+        return new IndexedDocument(dest,
+                (String) doc.getMetadata().get("source_filename"),
+                (String) doc.getMetadata().get("doc_id"));
+    }
+
+    // Runs after add, so a failed embedding call leaves the previous version in place.
+    private void deleteStale(Map<String, IndexedDocument> added) {
+        Set<String> docIds = new HashSet<>();
+        Set<List<String>> sources = new HashSet<>();
+        for (IndexedDocument entry : added.values()) {
+            if (entry.docId() != null) docIds.add(entry.docId());
+            if (entry.sourceFilename() != null) sources.add(List.of(entry.destination(), entry.sourceFilename()));
+        }
+
+        List<String> stale = index.entrySet().stream()
+                .filter(e -> !added.containsKey(e.getKey()))
+                .filter(e -> {
+                    IndexedDocument old = e.getValue();
+                    return (old.docId() != null && docIds.contains(old.docId()))
+                            || (old.sourceFilename() != null && sources.contains(List.of(old.destination(), old.sourceFilename())));
+                })
+                .map(Map.Entry::getKey)
+                .toList();
+
+        if (stale.isEmpty()) return;
+        vectorStore.delete(stale);
+        stale.forEach(index::remove);
+        log.info("Deleted {} outdated documents replaced by this ingestion", stale.size());
     }
 
     private Document sanitizeDocument(Document doc) {

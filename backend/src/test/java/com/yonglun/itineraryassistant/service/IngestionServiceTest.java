@@ -358,13 +358,13 @@ class IngestionServiceTest {
             assertThat(capturedDocs).hasSize(2);
 
             assertThat(capturedDocs.get(0).getId()).isNotBlank();
-            assertThat(capturedDocs.get(0).getText()).isEqualTo("Article 1 about Osaka street food in Dotonbori");
+            assertThat(capturedDocs.get(0).getText()).isEqualTo("Destination: Osaka\n\nArticle 1 about Osaka street food in Dotonbori");
             assertThat(capturedDocs.get(0).getMetadata())
                     .containsEntry("destination", "Osaka")
                     .containsEntry("type", "travel_guide");
 
             assertThat(capturedDocs.get(1).getId()).isNotBlank();
-            assertThat(capturedDocs.get(1).getText()).isEqualTo("Article 2 about Osaka Castle and gardens");
+            assertThat(capturedDocs.get(1).getText()).isEqualTo("Destination: Osaka\n\nArticle 2 about Osaka Castle and gardens");
             assertThat(capturedDocs.get(1).getMetadata())
                     .containsEntry("destination", "Osaka")
                     .containsEntry("type", "travel_guide");
@@ -396,8 +396,8 @@ class IngestionServiceTest {
             verify(vectorStore, times(1)).add(documentsCaptor.capture());
             List<Document> captured = documentsCaptor.getValue();
             assertThat(captured).hasSize(2);
-            assertThat(captured.get(0).getText()).isEqualTo("Valid article");
-            assertThat(captured.get(1).getText()).isEqualTo("Another valid article");
+            assertThat(captured.get(0).getText()).isEqualTo("Destination: Kyoto\n\nValid article");
+            assertThat(captured.get(1).getText()).isEqualTo("Destination: Kyoto\n\nAnother valid article");
         }
 
         @Test
@@ -434,9 +434,9 @@ class IngestionServiceTest {
             verify(vectorStore, times(1)).add(documentsCaptor.capture());
             List<Document> captured = documentsCaptor.getValue();
             assertThat(captured).hasSize(2);
-            assertThat(captured.get(0).getText()).isEqualTo("Article 1 with embedded null byte.");
+            assertThat(captured.get(0).getText()).isEqualTo("Destination: Kyoto\n\nArticle 1 with embedded null byte.");
             assertThat(captured.get(0).getMetadata()).containsEntry("destination", "Kyoto");
-            assertThat(captured.get(1).getText()).isEqualTo("Article 2 about shrines.");
+            assertThat(captured.get(1).getText()).isEqualTo("Destination: Kyoto\n\nArticle 2 about shrines.");
             assertThat(captured.get(1).getMetadata()).containsEntry("destination", "Kyoto");
         }
     }
@@ -515,9 +515,9 @@ class IngestionServiceTest {
             verify(vectorStore, times(1)).add(documentsCaptor.capture());
             List<Document> docs = documentsCaptor.getValue();
             assertThat(docs).hasSize(2);
-            assertThat(docs.get(0).getText()).isEqualTo("Kyoto is famous for historic temples and gardens.");
+            assertThat(docs.get(0).getText()).isEqualTo("Destination: Kyoto\n\nKyoto is famous for historic temples and gardens.");
             assertThat(docs.get(0).getMetadata()).containsEntry("destination", "Kyoto");
-            assertThat(docs.get(1).getText()).isEqualTo("Arashiyama bamboo grove is best visited early morning.");
+            assertThat(docs.get(1).getText()).isEqualTo("Destination: Kyoto\n\nArashiyama bamboo grove is best visited early morning.");
         }
 
         @Test
@@ -757,11 +757,98 @@ class IngestionServiceTest {
             List<Document> docs = documentsCaptor.getValue();
             assertThat(docs).hasSize(2);
             assertThat(docs.get(0).getText()).doesNotContain("\u0000");
-            assertThat(docs.get(0).getText()).isEqualTo("First paragraph with null byte.");
+            assertThat(docs.get(0).getText()).isEqualTo("Destination: Osaka\n\nFirst paragraph with null byte.");
             assertThat(docs.get(0).getMetadata()).containsEntry("destination", "Osaka");
             assertThat(docs.get(1).getText()).doesNotContain("\u0000");
-            assertThat(docs.get(1).getText()).isEqualTo("Second paragraph with null byte.");
+            assertThat(docs.get(1).getText()).isEqualTo("Destination: Osaka\n\nSecond paragraph with null byte.");
             assertThat(docs.get(1).getMetadata()).containsEntry("destination", "Osaka");
+        }
+    }
+
+    @Nested
+    @DisplayName("Chunking and replacement")
+    class ChunkingAndReplacementTests {
+
+        @Captor
+        private ArgumentCaptor<List<String>> idsCaptor;
+
+        private MockMultipartFile text(String name, String content) {
+            return new MockMultipartFile("file", name, "text/plain", content.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private List<Document> lastAdded(int calls) {
+            verify(vectorStore, times(calls)).add(documentsCaptor.capture());
+            return documentsCaptor.getValue();
+        }
+
+        @Test
+        @DisplayName("Headings are merged into the paragraph that follows")
+        void testHeadingsAreMerged() throws Exception {
+            ingestionService.ingestFile(text("n.md", "# Kyoto\n\nTemples\n\nKinkaku-ji is golden."), "Kyoto");
+
+            assertThat(lastAdded(1)).extracting(Document::getText)
+                    .containsExactly("Destination: Kyoto\n\n# Kyoto\n\nTemples\n\nKinkaku-ji is golden.");
+        }
+
+        @Test
+        @DisplayName("Long articles and structured content are chunked, each chunk keeping its header")
+        void testLongContentIsChunked() {
+            String longText = "Kyoto has many quiet temple gardens. ".repeat(400);
+
+            ingestionService.ingestDestinationKnowledge(List.of(longText), "Kyoto");
+            assertThat(lastAdded(1)).hasSizeGreaterThan(1)
+                    .allSatisfy(d -> assertThat(d.getText()).startsWith("Destination: Kyoto"));
+
+            ingestionService.ingestDocuments(List.of(new TravelDocumentDto(
+                    "g", "Kyoto", "Gardens", null, null, longText, null, null, null, null)), null);
+            List<Document> chunks = lastAdded(2);
+            assertThat(chunks).hasSizeGreaterThan(1)
+                    .allSatisfy(d -> assertThat(d.getText()).contains("Title: Gardens"));
+            assertThat(chunks).extracting(Document::getId).doesNotHaveDuplicates().contains(uuidOf("g"));
+
+            ingestionService.ingestDocuments(List.of(new TravelDocumentDto(
+                    "g", "Kyoto", "Gardens", null, null, "Now short.", null, null, null, null)), null);
+            verify(vectorStore).delete(idsCaptor.capture());
+            assertThat(idsCaptor.getValue()).hasSize(chunks.size() - 1).doesNotContain(uuidOf("g"));
+        }
+
+        @Test
+        @DisplayName("Re-uploading an edited file deletes only that file's outdated rows")
+        void testReuploadReplacesOldRows() throws Exception {
+            ingestionService.ingestFile(text("a.txt", "Old fact.\n\nKept fact."), "Kyoto");
+            String oldId = lastAdded(1).get(0).getId();
+            ingestionService.ingestFile(text("b.txt", "Other file."), "Kyoto");
+            ingestionService.ingestFile(text("a.txt", "Same name elsewhere."), "Osaka");
+            verify(vectorStore, never()).delete(anyList());
+
+            ingestionService.ingestFile(text("a.txt", "New fact.\n\nKept fact."), "Kyoto");
+
+            verify(vectorStore).delete(idsCaptor.capture());
+            assertThat(idsCaptor.getValue()).containsExactly(oldId);
+            assertThat(ingestionService.getIngestedDocumentCount()).isEqualTo(4);
+        }
+
+        @Test
+        @DisplayName("Text shared by two files survives re-uploading one of them")
+        void testSharedTextSurvives() throws Exception {
+            ingestionService.ingestFile(text("a.txt", "Shared fact."), "Kyoto");
+            ingestionService.ingestFile(text("b.txt", "Shared fact."), "Kyoto");
+            ingestionService.ingestFile(text("b.txt", "Changed fact."), "Kyoto");
+
+            assertThat(ingestionService.getIngestedDocumentCount()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("A failed re-upload keeps the previous rows")
+        void testFailedReuploadKeepsOldRows() throws Exception {
+            ingestionService.ingestFile(text("a.txt", "Old fact."), "Kyoto");
+            doThrow(new IllegalStateException("embedding down")).when(vectorStore).add(anyList());
+
+            assertThrows(IllegalStateException.class,
+                    () -> ingestionService.ingestFile(text("a.txt", "New fact."), "Kyoto"));
+
+            verify(vectorStore, never()).delete(anyList());
+            assertThat(ingestionService.getIngestedDocumentCount()).isEqualTo(1);
         }
     }
 
@@ -828,7 +915,10 @@ class IngestionServiceTest {
         @Test
         @DisplayName("restoreDocumentIndex repopulates counts after restart without overwriting live entries")
         void testRestoreDocumentIndex() {
-            ingestionService.restoreDocumentIndex(Map.of("a", "Kyoto", "b", "Kyoto", "c", "Osaka"));
+            ingestionService.restoreDocumentIndex(Map.of(
+                    "a", new IngestionService.IndexedDocument("Kyoto", null, null),
+                    "b", new IngestionService.IndexedDocument("Kyoto", null, null),
+                    "c", new IngestionService.IndexedDocument("Osaka", null, null)));
 
             assertThat(ingestionService.getIngestedDocumentCount()).isEqualTo(3);
             assertThat(ingestionService.getDestinationDocumentCounts()).containsEntry("Kyoto", 2).containsEntry("Osaka", 1);
