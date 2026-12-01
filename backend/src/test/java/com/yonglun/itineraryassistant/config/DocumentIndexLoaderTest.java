@@ -1,6 +1,7 @@
 package com.yonglun.itineraryassistant.config;
 
 import com.yonglun.itineraryassistant.service.IngestionService;
+import com.yonglun.itineraryassistant.service.IngestionService.IndexedDocument;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
@@ -25,6 +26,7 @@ class DocumentIndexLoaderTest {
         ResultSet row = mock(ResultSet.class);
         when(row.getString(1)).thenReturn("id-1");
         when(row.getString(2)).thenReturn("Kyoto");
+        when(row.getString(3)).thenReturn("guide.pdf");
         doAnswer(inv -> {
             inv.<RowCallbackHandler>getArgument(1).processRow(row);
             return null;
@@ -32,7 +34,7 @@ class DocumentIndexLoaderTest {
 
         new DocumentIndexLoader(jdbcTemplate, properties, ingestionService).loadExistingDocuments();
 
-        verify(ingestionService).restoreDocumentIndex(Map.of("id-1", "Kyoto"));
+        verify(ingestionService).restoreDocumentIndex(Map.of("id-1", new IndexedDocument("Kyoto", "guide.pdf", null)));
     }
 
     @Test

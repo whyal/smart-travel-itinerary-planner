@@ -218,9 +218,13 @@ curl -X POST "http://localhost:8080/api/knowledge/articles" \
 
 Upload travel guide files directly via `multipart/form-data`. The backend automatically parses and chunks the file based on format:
 
-1. **PDF Documents (`.pdf`)**: Parsed page-by-page and split into token chunks using `TokenTextSplitter`.
+1. **PDF Documents (`.pdf`)**: Parsed page-by-page.
 2. **JSON Datasets (`.json`)**: Supports arrays of `TravelDocumentDto`, arrays of raw strings, or objects with `"documents"`/`"articles"` wrappers.
-3. **Plain Text / Markdown (`.txt`, `.md`)**: Automatically segmented by double newlines into distinct article sections.
+3. **Plain Text / Markdown (`.txt`, `.md`)**: Automatically segmented by double newlines into distinct article sections. Headings are merged into the section that follows.
+
+All formats, including the JSON endpoints, split long text into token chunks using `TokenTextSplitter` and prefix each chunk with its destination.
+
+Re-uploading a file with the same name and destination replaces its previous chunks, so give different guides different filenames. Re-ingesting a structured document with the same `id` replaces it.
 
 **Example: Upload a PDF Travel Guide**:
 

@@ -1,6 +1,7 @@
 package com.yonglun.itineraryassistant.config;
 
 import com.yonglun.itineraryassistant.service.IngestionService;
+import com.yonglun.itineraryassistant.service.IngestionService.IndexedDocument;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -32,14 +33,14 @@ public class DocumentIndexLoader {
     public void loadExistingDocuments() {
         String table = embeddingProperties.getEffectiveTableName();
         try {
-            Map<String, String> destinationById = new HashMap<>();
+            Map<String, IndexedDocument> documentsById = new HashMap<>();
             jdbcTemplate.query(
-                    "SELECT CAST(id AS varchar), metadata->>'destination' FROM public." + table,
+                    "SELECT CAST(id AS varchar), metadata->>'destination', metadata->>'source_filename', metadata->>'doc_id' FROM public." + table,
                     rs -> {
-                        destinationById.put(rs.getString(1), rs.getString(2));
+                        documentsById.put(rs.getString(1), new IndexedDocument(rs.getString(2), rs.getString(3), rs.getString(4)));
                     });
-            ingestionService.restoreDocumentIndex(destinationById);
-            log.info("Restored {} existing documents from vector table '{}'", destinationById.size(), table);
+            ingestionService.restoreDocumentIndex(documentsById);
+            log.info("Restored {} existing documents from vector table '{}'", documentsById.size(), table);
         } catch (Exception e) {
             log.warn("Could not read existing documents from vector table '{}': {}", table, e.getMessage());
         }
