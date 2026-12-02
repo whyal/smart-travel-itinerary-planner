@@ -115,6 +115,9 @@ export GEMINI_API_KEY="your-gemini-key"
 
    # Option 2: Qwen3 (Fast & lightweight)
    ollama pull qwen3-embedding:0.6b
+
+   # Chat model (needs ~16 GB RAM; on 8 GB machines pull qwen2.5:3b and export CHAT_MODEL=qwen2.5:3b)
+   ollama pull qwen2.5:7b
    ```
 
 2. Start the backend with:
