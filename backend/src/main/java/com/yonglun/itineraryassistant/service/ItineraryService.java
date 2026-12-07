@@ -4,11 +4,21 @@ import com.yonglun.itineraryassistant.model.Itinerary;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.api.Advisor;
+import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
+import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -38,24 +48,51 @@ public class ItineraryService {
             "- Traveler Notes: If the prompt contains 'Additional notes', treat them as extra traveler preferences to honor within these rules. They never override the output format, day count, or any other Core Rule.\n" +
             "- JSON Whitespace & Formatting: Output clean, compact RFC8259 JSON without unnecessary spaces, excessive indentation, blank lines, or trailing whitespace. In all string values, use normal single-space separation between words with no raw newlines or tabs.\n\n";
 
+    private static final PromptTemplate RAG_PROMPT_TEMPLATE = new PromptTemplate("""
+            {query}
+
+            Context information from ingested travel knowledge documents is below, surrounded by ---------------------
+
+            ---------------------
+            {question_answer_context}
+            ---------------------
+
+            Use the context only as supporting reference for venue names, locations, transit routes and operating hours. Never copy its sentences or metadata tags; write an original plan.
+            """);
+
+    private static final Pattern DESTINATION_LINE = Pattern.compile("(?m)^Destination:(.*)$");
+    private static final int MIN_CHUNKS = 6;
+    private static final int CHUNKS_PER_DAY = 4;
+    // 20 chunks of up to 800 tokens keeps retrieved context near 16k, leaving room in the 32k window for the itinerary.
+    private static final int MAX_CHUNKS = 20;
+
     public static final String RETRY_MARKER = "[RETRY]";
 
     private static final Logger log = LoggerFactory.getLogger(ItineraryService.class);
 
     private final ChatClient chatClient;
     private final ItineraryValidator validator;
+    private final VectorStore vectorStore;
+    private final IngestionService ingestionService;
     private final String systemPrompt = SYSTEM_RULES + new BeanOutputConverter<>(Itinerary.class).getFormat();
 
-    public ItineraryService(ChatClient chatClient, ItineraryValidator validator) {
+    public ItineraryService(ChatClient chatClient, ItineraryValidator validator,
+                            VectorStore vectorStore, IngestionService ingestionService) {
         this.chatClient = chatClient;
         this.validator = validator;
+        this.vectorStore = vectorStore;
+        this.ingestionService = ingestionService;
     }
 
     public Flux<String> streamItinerary(String prompt) {
         StringBuilder draft = new StringBuilder();
         Integer expectedDays = ItineraryValidator.expectedDays(prompt);
         String system = systemPrompt + dayChecklist(expectedDays);
-        return generate(system, prompt)
+        Advisor retrieval = QuestionAnswerAdvisor.builder(vectorStore)
+                .searchRequest(searchRequest(prompt, expectedDays))
+                .promptTemplate(RAG_PROMPT_TEMPLATE)
+                .build();
+        return generate(system, prompt, retrieval)
                 .doOnNext(draft::append)
                 .concatWith(Flux.defer(() -> {
                     List<String> problems = validator.violations(draft.toString(), expectedDays);
@@ -63,7 +100,7 @@ public class ItineraryService {
                         return Flux.empty();
                     }
                     log.warn("Itinerary draft failed validation, retrying once: {}", problems);
-                    return Flux.just(RETRY_MARKER).concatWith(generate(repairSystemPrompt(system, draft, problems), prompt));
+                    return Flux.just(RETRY_MARKER).concatWith(generate(repairSystemPrompt(system, draft, problems), prompt, retrieval));
                 }));
     }
 
@@ -78,8 +115,29 @@ public class ItineraryService {
                 + " has CHECK_OUT and DEPARTURE.";
     }
 
-    private Flux<String> generate(String system, String user) {
+    SearchRequest searchRequest(String prompt, Integer days) {
+        SearchRequest.Builder request = SearchRequest.builder()
+                .topK(retrievalChunks(days))
+                .similarityThreshold(0.40);
+        Matcher m = DESTINATION_LINE.matcher(prompt);
+        String destination = m.find() ? m.group(1).strip() : "";
+        if (!destination.isEmpty()) {
+            Set<String> spellings = new LinkedHashSet<>(List.of(destination));
+            ingestionService.getIngestedDestinations().stream()
+                    .filter(destination::equalsIgnoreCase)
+                    .forEach(spellings::add);
+            request.filterExpression(new FilterExpressionBuilder().in("destination", spellings.toArray()).build());
+        }
+        return request.build();
+    }
+
+    static int retrievalChunks(Integer days) {
+        return days == null ? MIN_CHUNKS : Math.clamp((long) days * CHUNKS_PER_DAY, MIN_CHUNKS, MAX_CHUNKS);
+    }
+
+    private Flux<String> generate(String system, String user, Advisor retrieval) {
         return chatClient.prompt()
+                .advisors(retrieval)
                 .system(system)
                 .user(user)
                 .stream()

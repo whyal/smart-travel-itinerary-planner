@@ -8,11 +8,17 @@ import org.mockito.Answers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.api.Advisor;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import reactor.core.publisher.Flux;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
@@ -28,15 +34,21 @@ class ItineraryServiceTest {
     @Mock(answer = Answers.RETURNS_DEEP_STUBS)
     private ChatClient chatClient;
 
+    @Mock
+    private VectorStore vectorStore;
+
+    @Mock
+    private IngestionService ingestionService;
+
     private ItineraryService itineraryService;
 
     @BeforeEach
     void setUp() {
-        itineraryService = new ItineraryService(chatClient, new ItineraryValidator(new ObjectMapper()));
+        itineraryService = new ItineraryService(chatClient, new ItineraryValidator(new ObjectMapper()), vectorStore, ingestionService);
     }
 
     private void stubResponses(Flux<String> first, Flux<String> second) {
-        when(chatClient.prompt().system(anyString()).user(anyString()).stream().content())
+        when(chatClient.prompt().advisors(any(Advisor.class)).system(anyString()).user(anyString()).stream().content())
                 .thenReturn(first, second);
     }
 
@@ -56,6 +68,26 @@ class ItineraryServiceTest {
         List<String> chunks = itineraryService.streamItinerary("Days: 1").collectList().block();
 
         assertThat(chunks).containsExactly("{\"destination\":\"Kyoto\"}", ItineraryService.RETRY_MARKER, VALID);
+    }
+
+    @Test
+    void retrievalIsLimitedToTheTripDestinationInAnyIngestedSpelling() {
+        when(ingestionService.getIngestedDestinations()).thenReturn(Set.of("Kyoto", "Osaka"));
+
+        SearchRequest request = itineraryService.searchRequest("Destination:  kyoto \nDays: 3\nPace: x", 3);
+
+        assertThat(request.getFilterExpression())
+                .isEqualTo(new FilterExpressionBuilder().in("destination", "kyoto", "Kyoto").build());
+        assertThat(request.getTopK()).isEqualTo(12);
+        assertThat(itineraryService.searchRequest("Days: 3", 3).getFilterExpression()).isNull();
+    }
+
+    @Test
+    void retrievalChunksScaleWithTripLength() {
+        assertThat(ItineraryService.retrievalChunks(null)).isEqualTo(6);
+        assertThat(ItineraryService.retrievalChunks(1)).isEqualTo(6);
+        assertThat(ItineraryService.retrievalChunks(3)).isEqualTo(12);
+        assertThat(ItineraryService.retrievalChunks(30)).isEqualTo(20);
     }
 
     @Test
