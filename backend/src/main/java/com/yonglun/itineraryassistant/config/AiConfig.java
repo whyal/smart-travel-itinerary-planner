@@ -4,14 +4,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
 import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.google.genai.GoogleGenAiChatModel;
 import org.springframework.ai.ollama.OllamaChatModel;
 import org.springframework.ai.openai.OpenAiChatModel;
-import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.SimpleVectorStore;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.pgvector.PgVectorStore;
@@ -148,32 +145,7 @@ public class AiConfig {
     }
 
     @Bean
-    public ChatClient chatClient(
-            ChatClient.Builder builder,
-            VectorStore vectorStore) {
-
-        PromptTemplate travelRagPromptTemplate = new PromptTemplate("""
-                {query}
-
-                Context information from ingested travel knowledge documents is below, surrounded by ---------------------
-
-                ---------------------
-                {question_answer_context}
-                ---------------------
-
-                Use the context only as supporting reference for venue names, locations, transit routes and operating hours. Never copy its sentences or metadata tags; write an original plan.
-                """);
-
-        return builder
-                .defaultAdvisors(
-                        QuestionAnswerAdvisor.builder(vectorStore)
-                                .searchRequest(SearchRequest.builder()
-                                        .topK(6)
-                                        .similarityThreshold(0.40)
-                                        .build())
-                                .promptTemplate(travelRagPromptTemplate)
-                                .build()
-                )
-                .build();
+    public ChatClient chatClient(ChatClient.Builder builder) {
+        return builder.build();
     }
 }
